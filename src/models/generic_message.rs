@@ -10,6 +10,7 @@ use crate::models::topic::Topic;
 
 const KNOWN_FEATURES: &[&str] = &[
     "temperature",
+    "temperatureStatus",
     "humidity",
     "light",
     "airpressure",
@@ -20,6 +21,12 @@ const KNOWN_FEATURES: &[&str] = &[
     "iaq",
     "voc",
     "eco2",
+    "pm1",
+    "pm25",
+    "pm4",
+    "pm10",
+    "vocIndex",
+    "noxIndex",
     "altitude",
     "ph",
     "co2",
@@ -87,6 +94,15 @@ impl GenericMessage {
         if !KNOWN_FEATURES.contains(&self.topic.feature_name.as_str()) {
             return Err(MessageError::ValidationError(format!("unknown feature_name: {}", self.topic.feature_name)));
         }
+        if self.topic.feature_name == "temperatureStatus"
+            && !self
+                .payload
+                .get("value")
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v.fract() == 0.0 && (0.0..=5.0).contains(&v))
+        {
+            return Err(MessageError::ValidationError("status value must be an integer from 0 to 5".into()));
+        }
         if self.topic.feature_name == "mode"
             && !self
                 .payload
@@ -109,9 +125,17 @@ impl GenericMessage {
     }
 
     pub fn get_bson_value(&self) -> Option<Bson> {
+        if self.topic.feature_name == "temperatureStatus" {
+            return self
+                .payload
+                .get("value")
+                .and_then(Value::as_f64)
+                .filter(|v| v.fract() == 0.0 && (0.0..=5.0).contains(v))
+                .map(|v| Bson::Int64(v as i64));
+        }
         match self.topic.feature_name.as_str() {
             "temperature" | "humidity" | "light" | "airpressure" | "mode" | "iaq" | "voc" | "eco2" | "altitude"
-            | "ph" | "co2" => self.get_value_as_bson_f64(),
+            | "pm1" | "pm25" | "pm4" | "pm10" | "vocIndex" | "noxIndex" | "ph" | "co2" => self.get_value_as_bson_f64(),
             "motion" | "airquality" | "online" | "level" => self.get_value_as_bson_i64(),
             _ => None,
         }
@@ -146,6 +170,17 @@ mod tests {
             signature: "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899".to_string(),
             topic: Topic::new(format!("sensors/{}/{}", device_uuid, sensor_type).as_str()).unwrap(),
             payload: json!({ "value": 21.0 }),
+        }
+    }
+
+    #[test]
+    fn pm_features_validate_and_preserve_fractional_bson_values() {
+        for name in ["pm1", "pm25", "pm4", "pm10", "vocIndex", "noxIndex"] {
+            let mut msg = valid_generic_message();
+            msg.topic.feature_name = name.into();
+            msg.payload = json!({"value": 123.4});
+            msg.validate().expect("PM feature must validate");
+            assert_eq!(msg.get_bson_value(), Some(mongodb::bson::Bson::Double(123.4)));
         }
     }
 
@@ -312,5 +347,27 @@ mod tests {
         generic_msg.payload = json!({ "value": 1.5 });
 
         assert_eq!(generic_msg.get_value_as_bson_i64(), None);
+    }
+
+    #[test]
+    fn temperature_status_is_a_validated_mongodb_integer() {
+        let mut msg = valid_generic_message();
+        msg.topic.feature_name = "temperatureStatus".into();
+        for code in 0..=5 {
+            for value in [json!(code), json!(code as f64)] {
+                msg.payload = json!({"value": value});
+                assert!(msg.validate().is_ok());
+                assert_eq!(msg.get_bson_value(), Some(mongodb::bson::Bson::Int64(code)));
+            }
+        }
+        for value in [json!(-1), json!(6), json!(1.5), json!(true), json!("2"), json!(null)] {
+            msg.payload = json!({"value": value});
+            assert!(msg.validate().is_err());
+            assert!(msg.get_bson_value().is_none());
+        }
+        msg.payload = json!({"value": 2});
+        msg.topic.feature_name = "humidityStatus".into();
+        assert!(msg.validate().is_err());
+        assert!(msg.get_bson_value().is_none());
     }
 }

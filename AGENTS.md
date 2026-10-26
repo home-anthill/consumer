@@ -6,7 +6,7 @@ This file provides guidance to coding agents when working with code in this repo
 
 This is **ks89-consumer**, a Rust async AMQP consumer service that reads sensor data messages from RabbitMQ and persists them to MongoDB. Part of the [home-anthill](https://github.com/home-anthill/docs) IoT platform.
 
-Current version: **3.1.0** (Cargo.toml)
+Current version: **5.0.0** (Cargo.toml)
 
 ## Build & Development Commands
 
@@ -35,6 +35,7 @@ There are two layers of tests; all run sequentially (`--test-threads 1`):
 - **Integration tests** — inside `src/tests_integration/tests.rs` (in-tree, accessed via `crate::` imports); require real infrastructure
 
 **Infrastructure requirements for integration tests:**
+- Redis for signed nonce replay claims (`REDIS_REPLAY_URI`; DB 15 is reserved for test fixtures)
 - MongoDB replica set running on `localhost:27017` (needed for transactions; sharded-mongodb-compose provides this)
 - RabbitMQ running on `localhost:5672` with management UI on `15672` (default guest/guest credentials)
 - `rabbitmqadmin` CLI installed (tool for publishing test messages to queues via management API)
@@ -54,7 +55,7 @@ There are two layers of tests; all run sequentially (`--test-threads 1`):
 1. `main()` → loads config (env vars via `dotenvy`/`envy`), connects to MongoDB (with retry), connects to Redis for signed nonce replay protection, connects to RabbitMQ via `AmqpClient`
 2. Consumes messages in a loop via `tokio::select!` with biased SIGTERM/SIGINT shutdown (graceful drain, then `close_connection()`)
 3. Each delivery goes through `process_delivery()`: AMQP HMAC-SHA256 verification (constant-time; reads `x-hmac-sha256` header), JSON deserialization into `GenericMessage`, validation (UUID format, feature_name whitelist, non-empty fields), registered feature/topic consistency check, signed MQTT HMAC verification, Redis nonce replay claim
-4. `feature_name` routes the sensor value to either `f64` (temperature, humidity, light, airpressure) or `i64` (motion, airquality, online)
+4. `feature_name` routes the sensor value to `f64` for `temperature`, `humidity`, `light`, `airpressure`, `mode`, `iaq`, `voc`, `eco2`, `altitude`, `co2`, `ph`, `pm1`, `pm25`, `pm4`, `pm10`, `vocIndex`, and `noxIndex` or `i64` for `motion`, `airquality`, `level`, `temperatureStatus`, and `online`. Keep this aligned with `register::FeatureName::is_float()`.
 5. The sensor document is loaded by device/feature identity; `apiTokenEncrypted` is decrypted with `API_TOKEN_ENCRYPTION_KEY` and used to verify the signed MQTT payload. The signed payload format is `deviceUuid\nfeatureUuid\nfeatureName\ntimestamp\nnonce\npayloadJson`.
 6. Updates the sensor document in MongoDB via atomic `findOneAndUpdate` with 30-second timeout
 7. Acks on success, Nacks (no requeue) on error; ack/nack failures trigger `wait_for_recovery()`

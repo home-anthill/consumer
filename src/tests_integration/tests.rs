@@ -55,7 +55,7 @@ fn run_rabbitmqadmin_cli(payload: &str, hmac_secret: &str, message_id: &str, use
         .arg("publish")
         .arg("message")
         .arg("-k")
-        .arg("ks89")
+        .arg(std::env::var("AMQP_QUEUE_NAME").unwrap_or_else(|_| "ks89".to_string()))
         .arg("-e")
         .arg("amq.default")
         .arg("-m")
@@ -132,7 +132,7 @@ fn purge_queue_rabbitmqadmin_cli(username: &str, password: &str) {
         .arg("purge")
         .arg("queue")
         .arg("--name")
-        .arg("ks89")
+        .arg(std::env::var("AMQP_QUEUE_NAME").unwrap_or_else(|_| "ks89".to_string()))
         .spawn()
         .unwrap()
         .wait()
@@ -144,12 +144,19 @@ fn purge_queue_rabbitmqadmin_cli(username: &str, password: &str) {
 async fn ok_receive_float_amqp_message() {
     for (sensor_type, value) in [
         ("temperature", 12.23),
+        ("temperatureStatus", 3.0),
         ("altitude", -12.5),
         ("ph", 7.25),
         ("co2", 850.0),
         ("iaq", 75.5),
         ("voc", 0.75),
         ("eco2", 650.0),
+        ("pm1", 12.3),
+        ("pm25", 23.4),
+        ("pm4", 34.5),
+        ("pm10", 45.6),
+        ("vocIndex", 123.4),
+        ("noxIndex", 234.5),
     ] {
         receive_float_amqp_message(sensor_type, value).await;
     }
@@ -260,7 +267,9 @@ async fn receive_float_amqp_message(sensor_type: &str, value: f64) {
 #[tokio::test]
 #[test_log::test]
 async fn ok_receive_int_amqp_message() {
-    for (sensor_type, value) in [("motion", 1), ("level", 0), ("level", 1)] {
+    for (sensor_type, value) in
+        [("motion", 1), ("level", 0), ("level", 1), ("temperatureStatus", 0), ("temperatureStatus", 5)]
+    {
         receive_int_amqp_message(sensor_type, value).await;
     }
 }

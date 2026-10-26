@@ -5,9 +5,10 @@
 
 ### Features
 
-- Added support for `altitude`, `co2`, `level`, and `ph` using the existing sensor patterns. Validate and persist the new readings with the matching BSON numeric types.
+- Added support for `altitude`, `co2`, `level`, `ph`, `pm1`, `pm25`, `pm4`, `pm10`, `vocIndex`, and `noxIndex` using the existing sensor patterns. Validate and persist the new readings with the matching BSON numeric types.
 - Validate and store `iaq`, `voc`, and `eco2` in the existing float sensor path, with integration coverage.
 - Added `mode` sensor feature for thermostat
+- Added `temperatureStatus` sensor feature 
 
 ### Refactor
 
