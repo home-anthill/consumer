@@ -9,6 +9,7 @@
 - Validate and store `iaq`, `voc`, and `eco2` in the existing float sensor path, with integration coverage.
 - Added `mode` sensor feature for thermostat
 - Added `temperatureStatus` sensor feature 
+- Rebuild and register the AMQP consumer after a failed recovery or ended delivery stream, with bounded setup attempts.
 
 ### Refactor
 

@@ -1,5 +1,5 @@
 #![allow(clippy::uninlined_format_args)]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_lite::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
@@ -12,9 +12,10 @@ use sha2::Sha256;
 use tracing::{debug, error, info, warn};
 
 use consumer::amqp::{AmqpClient, read_message};
-use consumer::config::init;
+use consumer::config::{Env, init};
 use consumer::db::connect;
 use consumer::db::sensor::{SensorAuth, find_sensor_auth, update_sensor};
+use consumer::errors::amqp_error::AmqpError;
 use consumer::errors::message_error::MessageError;
 use consumer::models::generic_message::GenericMessage;
 use consumer::models::sensor::Sensor;
@@ -143,45 +144,34 @@ async fn main() {
 
     // 4. Init RabbitMQ
     info!(target: "app", "Initializing RabbitMQ...");
-    let mut amqp_client =
-        AmqpClient::new(env.amqp_uri.clone(), env.amqp_queue_name.clone()).consumer(env.amqp_consumer_tag.clone());
-    amqp_client.connect(true).await.unwrap_or_else(|error| {
-        error!(target: "app", "RabbitMQ - cannot connect {:?}", error);
-        std::process::exit(1)
-    });
-
     // Pin the shutdown future once so signal handlers are registered before the loop starts
     // and are not re-created on each iteration.
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    // Allow shutdown while RabbitMQ is connecting, and prioritize it if both branches are ready
+    let mut amqp_client = tokio::select! {
+        biased;
+        sig = &mut shutdown => {
+            info!(target: "app", "Received {}, shutting down gracefully", sig);
+            return;
+        }
+        client = connect_amqp(&env) => client,
+    };
 
     loop {
+        // Give shutdown priority over taking the next delivery.
         let delivery_res = tokio::select! {
             biased;
             sig = &mut shutdown => {
                 info!(target: "app", "Received {}, shutting down gracefully", sig);
                 break;
             }
-            result = async {
-                match amqp_client.consumer.as_mut() {
-                    Some(c) => c.next().await,
-                    None => None,
-                }
-            } => {
-                if let Some(res) = result {
-                    res
-                } else {
-                    if amqp_client.consumer.is_none() {
-                        error!(target: "app", "AMQP consumer not initialized");
-                    }
-                    break;
-                }
-            }
+            result = amqp_client.consumer.as_mut().expect("AMQP consumer was registered").next() => result,
         };
-        match delivery_res {
-            Ok(delivery) => {
-                // L3: inline ack/nack so nack failure triggers connection recovery.
-                match process_delivery(
+        let failure = match delivery_res {
+            Some(Ok(delivery)) => {
+                // Finish processing this delivery, then ack on success or nack without requeueing.
+                let acknowledgement = match process_delivery(
                     &delivery,
                     &database,
                     &redis_con,
@@ -190,36 +180,79 @@ async fn main() {
                 )
                 .await
                 {
-                    Ok(_) => {
-                        if let Err(nack_err) = delivery.ack(BasicAckOptions::default()).await {
-                            error!(target: "app", "Failed to ack delivery: {:?}", nack_err);
-                            let _ = amqp_client.wait_for_recovery(nack_err).await;
-                        }
+                    Ok(_) => delivery.ack(BasicAckOptions::default()).await,
+                    Err(err) => {
+                        error!(target: "app", "Nacking message due to processing error: {err}");
+                        delivery.nack(BasicNackOptions { requeue: false, ..Default::default() }).await
                     }
-                    Err(processing_err) => {
-                        error!(target: "app", "Nacking message due to processing error: {}", processing_err);
-                        if let Err(nack_err) =
-                            delivery.nack(BasicNackOptions { requeue: false, ..Default::default() }).await
-                        {
-                            error!(target: "app", "Failed to nack delivery: {:?}", nack_err);
-                            let _ = amqp_client.wait_for_recovery(nack_err).await;
-                        }
-                    }
+                };
+                match acknowledgement {
+                    Ok(_) => continue,
+                    Err(err) => Some(err),
                 }
             }
-            Err(err) => {
-                error!(target: "app", "AMQP consumer - delivery_res error = {:?}", err);
-                info!(target: "app", "AMQP consumer - waiting for recovery...");
-                let _ = amqp_client.wait_for_recovery(err).await;
+            Some(Err(err)) => Some(err),
+            None => None,
+        };
+
+        if let Some(err) = failure {
+            warn!(target: "app", "AMQP consumer operation failed: {err:?}, waiting for recovery");
+            // Let Lapin recover from stream or ack/nack errors, with a timeout and shutdown support.
+            let recovery = tokio::select! {
+                biased;
+                sig = &mut shutdown => {
+                    info!(target: "app", "Received {}, shutting down gracefully", sig);
+                    break;
+                }
+                result = tokio::time::timeout(AMQP_TIMEOUT, amqp_client.wait_for_recovery(err)) => result,
+            };
+            if matches!(recovery, Ok(Err(AmqpError::ErrorButRecovered(_)))) && amqp_client.is_connected(true) {
+                info!(target: "app", "AMQP consumer recovered");
+                continue;
             }
+            warn!(target: "app", "AMQP consumer recovery failed: {recovery:?}");
+        } else {
+            warn!(target: "app", "AMQP consumer stream ended unexpectedly");
         }
+
+        // Replace the connection and consumer if recovery fails or the stream ends.
+        info!(target: "app", "Rebuilding AMQP connection and consumer");
+        let _ = tokio::time::timeout(Duration::from_secs(5), amqp_client.close_connection()).await;
+        drop(amqp_client);
+        amqp_client = tokio::select! {
+            biased;
+            sig = &mut shutdown => {
+                info!(target: "app", "Received {}, shutting down gracefully", sig);
+                return;
+            }
+            client = connect_amqp(&env) => client,
+        };
     }
 
+    // Give the AMQP connection up to five seconds to close on shutdown.
     info!(target: "app", "Closing AMQP connection...");
-    if let Err(err) = amqp_client.close_connection().await {
-        error!(target: "app", "Failed to close AMQP connection: {:?}", err);
+    if let result @ (Err(_) | Ok(Err(_))) =
+        tokio::time::timeout(Duration::from_secs(5), amqp_client.close_connection()).await
+    {
+        error!(target: "app", "Failed to close AMQP connection: {result:?}");
     }
     info!(target: "app", "Shutdown complete");
+}
+
+const AMQP_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Limit each setup attempt to AMQP_TIMEOUT and retry with a fresh client after a five-second delay.
+async fn connect_amqp(env: &Env) -> AmqpClient {
+    loop {
+        let mut client =
+            AmqpClient::new(env.amqp_uri.clone(), env.amqp_queue_name.clone()).consumer(env.amqp_consumer_tag.clone());
+        match tokio::time::timeout(AMQP_TIMEOUT, client.connect(true)).await {
+            Ok(Ok(())) => return client,
+            failure => error!(target: "app", "AMQP consumer setup failed: {failure:?}, retrying in 5 seconds"),
+        }
+        drop(client);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 async fn process_delivery(
